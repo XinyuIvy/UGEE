@@ -1,0 +1,1450 @@
+---
+title: "ABCD Dataset Analysis"
+author: "Xinyu Zhang"
+date: today
+format: 
+  html: 
+    theme:
+        light: Litera
+        dark: Superhero
+    fig_caption: true
+    toc: true
+    toc-location: left
+    toc-expand: 3
+    code-fold: true
+    code-tools: true
+    code-block-border-left: true
+    grid:
+      body-width: 3000px
+    #   sidebar-width: 200px
+      margin-width: 0px
+    number-sections: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+```{r}
+# Packages
+library(readr); library(cowplot) # for plot_grid & get_legend
+library(pbmcapply); library(magrittr); library(dplyr)
+library(ggplot2); library(RESI); library(geepack)
+library(splines); library(tidyr); library(table1); library(MASS)
+library(tangram); library(ape); library(ade4); library(ggpubr)
+library(htmltools); library(SiMMR); library(Rcpp);
+library(dcortools); library(kableExtra); library(qs)
+
+import::from(table1, "label<-")
+import::from(dplyr, "select")
+
+if (dir.exists("ABCD")) setwd("ABCD")
+load("ABCD_datasets.RData") 
+
+# Import C++ functions
+sourceCpp("ugee1_general_V3.cpp", showOutput = FALSE)
+sourceCpp("ugee3_general_V3.cpp", showOutput = FALSE)
+
+options(digits = 4)
+```
+
+# ABCD datasets
+
+Three datasets were reordered to have the same order by ID.
+
+Dimensions 
+
+```{r}
+dim(cc_abcd_aseg)
+dim(cc_abcd_s)
+identical(cc_abcd_aseg$src_subject_id, cc_abcd_s$src_subject_id)
+```
+
+We'll remove patients with IDD and SCZ due the small sample sizes (there are 11 in total), and sample 80% from each diagnosis group
+
+```{r}
+# Remove patients with IDD and SCZ 
+idd_scz_ids <- cc_abcd_s %>% filter(dx %in% c("IDD", "SCZ")) %>% pull(src_subject_id)
+cc_abcd_aseg <- cc_abcd_aseg %>% filter(!(src_subject_id %in% idd_scz_ids))
+cc_abcd_s <- cc_abcd_s %>% filter(!(src_subject_id %in% idd_scz_ids))
+
+dim(cc_abcd_aseg)
+dim(cc_abcd_s)
+identical(cc_abcd_aseg$src_subject_id, cc_abcd_s$src_subject_id)
+```
+
+Compute the full distance matrix and scale it
+
+```{r functions}
+get_scaled_distance <- function(df, feature_prefix, 
+                                scale_modality = TRUE,
+                                center_modality = TRUE) {
+  ids <- df[["src_subject_id"]]
+  X <- df %>% select(contains(feature_prefix, ignore.case = FALSE)) %>% 
+    scale(., center = center_modality, scale = scale_modality)
+  dist_mat <- dist(X, method = "euclidean") %>% as.matrix()
+  rownames(dist_mat) <- colnames(dist_mat) <- ids
+  return(dist_mat)
+}
+
+
+get_p <- function(model, terms, ndigit = 3){
+  waldstat = t(model$theta[terms]) %*% solve(model$Sigma_theta[terms, terms]) %*% model$theta[terms]
+  overall = round(1- pchisq(waldstat, df = length(terms)), ndigit)
+  individual = sapply(terms, function(i) round(1- pchisq(t(model$theta[i]) %*% 
+                                                           solve(model$Sigma_theta[i,i]) %*% 
+                                                           model$theta[i], df = 1), ndigit))
+  return(list(overall = overall,
+              individual = individual))
+  
+}
+
+
+sample_data_combined <- function(percentile, 
+                                 scale_modality = TRUE, center_modality = TRUE,
+                                 scale_covariate = TRUE, center_covariate = TRUE) {
+  set.seed(1234)
+  
+  sample_ids <- cc_abcd_s %>%
+    group_by(dx) %>%
+    sample_frac(percentile/100, replace = FALSE) %>%
+    pull(src_subject_id)
+  
+  # variable table
+  s_sample <- cc_abcd_s %>%
+    filter(src_subject_id %in% sample_ids) %>%
+    select(src_subject_id, dx, BMI, handedness,
+           nihtbx_totalcomp_fc, cbcl_scr_syn_totprob_t) %>%
+    mutate(
+      dx_f = factor(dx, levels = c("CN", "ASD",
+                                   "Other Developmental", "Other Psychiatric")),
+      dx_bin = ifelse(dx == "CN", "CN", "Disorder"),
+      dx_bin_f = factor(dx_bin, levels = c("CN", "Disorder")),
+      BMI = as.numeric(scale(BMI, 
+                             scale = scale_covariate, 
+                             center = center_covariate)),
+      handedness = as.integer(factor(handedness)),
+      nihtbx_totalcomp_fc = as.numeric(scale(nihtbx_totalcomp_fc, 
+                                             scale = scale_covariate,
+                                             center = center_covariate)),
+      cbcl_scr_syn_totprob_t = as.numeric(scale(cbcl_scr_syn_totprob_t, 
+                                                scale = scale_covariate,
+                                                center = center_covariate))
+    )
+  
+  # outcomes
+  # 68 for cc_abcd_s and 247 for cc_abcd_aseg
+  ct_dist_sub <- get_scaled_distance(
+    filter(cc_abcd_s, src_subject_id %in% sample_ids), "CT", 
+    scale_modality = scale_modality,
+    center_modality = center_modality)
+  sa_dist_sub <- get_scaled_distance(
+    filter(cc_abcd_s, src_subject_id %in% sample_ids), "SA",
+    scale_modality = scale_modality,
+    center_modality = center_modality)
+  fc_dist_sub <- get_scaled_distance(
+    filter(cc_abcd_aseg, src_subject_id %in% sample_ids), "rsfmri",
+    scale_modality = scale_modality,
+    center_modality = center_modality)
+  
+  # Preparation for model
+  D <- list(as.matrix(ct_dist_sub), as.matrix(sa_dist_sub), as.matrix(fc_dist_sub))
+  D_mean <- Reduce("+", D) / length(D)
+  zmat <- s_sample %>% 
+    select(c("BMI", "handedness", "nihtbx_totalcomp_fc", "cbcl_scr_syn_totprob_t")) %>%
+    as.matrix()
+
+  
+  result_list <- list(
+        s_sample = s_sample,
+        ct_dist_sub = ct_dist_sub,
+        sa_dist_sub = sa_dist_sub,
+        fc_dist_sub = fc_dist_sub,
+        D = D,
+        D_mean = D_mean,
+        zmat = zmat
+      )
+  
+  if(identical(s_sample$src_subject_id, rownames(ct_dist_sub))){
+    return(result_list)
+  }
+}
+
+
+UGEE_analysis <- function(sample_data, group_number = c(2, 4), 
+                          cor_mat = cor_mat){
+  
+  if(group_number == 2){
+    group = sample_data$s_sample$dx_bin_f
+  }else if(group_number == 4){
+    group = sample_data$s_sample$dx_f
+  }else{
+    stop("Number of groups is wrong.")
+  }
+  
+  # ---- UGEE1 ----
+  ## Without interaction
+  ### order of zmat is adjusted within sample_data_combined function
+  ugee1_nointer_time <- system.time({
+      ugee1_nointer <- ugee1_general(dmat = sample_data$D_mean, 
+                                    grp_all = as.numeric(group), 
+                                    z = sample_data$zmat) 
+    })["elapsed"]
+  cat("ugee1_nointer_time", ugee1_nointer_time, "\n")
+  
+  ## With interaction
+  ugee1_interact_time <- system.time({
+      ugee1_interact <- ugee1_general(sample_data$D_mean, 
+                                      grp_all = as.numeric(group), 
+                                      z = sample_data$zmat,
+                                      include_interaction = TRUE)
+    })["elapsed"]
+  cat("ugee1_interact_time", ugee1_interact_time, "\n")
+  
+  # ---- UGEE3 ----
+  # Independent
+  ## Without interaction
+  ugee3_indep_nointer_time <- system.time({
+      ugee3_indep_nointer <- ugee3_general(dij_all = sample_data$D,
+                              grp_all = as.numeric(group), 
+                              z = sample_data$zmat)
+    })["elapsed"]
+  cat("ugee3_indep_nointer_time", ugee3_indep_nointer_time, "\n")
+  
+  ## With interaction
+  ugee3_indep_covlast_time <- system.time({
+      ugee3_indep_covlast <- ugee3_general(dij_all = sample_data$D, 
+                                         grp_all = as.numeric(group), 
+                                         z = sample_data$zmat, 
+                                         interaction_type = "cov_last")
+    })["elapsed"]
+  cat("ugee3_indep_covlast_time", ugee3_indep_covlast_time, "\n")
+  
+  # Correlated
+  ## Without interaction
+  ugee3_corr_nointer_time <- system.time({
+      ugee3_corr_nointer <- ugee3_general(dij_all = sample_data$D,
+                              grp_all = as.numeric(group), 
+                              R_input = cor_mat,
+                              z = sample_data$zmat)
+    })["elapsed"]
+  cat("ugee3_corr_nointer_time", ugee3_corr_nointer_time, "\n")
+  
+  ## With interaction
+  ugee3_corr_covlast_time <- system.time({
+      ugee3_corr_covlast <- ugee3_general(dij_all = sample_data$D, 
+                                         grp_all = as.numeric(group), 
+                                         R_input = cor_mat,
+                                         z = sample_data$zmat, 
+                                         interaction_type = "cov_last")
+    })["elapsed"]
+  cat("ugee3_corr_covlast_time", ugee3_corr_covlast_time, "\n")
+  
+  
+  
+  return(list(
+    UGEE1 = list(
+      ugee1_nointer = ugee1_nointer,
+      ugee1_interact = ugee1_interact,
+      ugee1_nointer_time = ugee1_nointer_time,
+      ugee1_interact_time = ugee1_interact_time
+    ),
+    UGEE3 = list(
+      ugee3_indep_nointer = ugee3_indep_nointer,
+      ugee3_indep_covlast = ugee3_indep_covlast,
+      ugee3_corr_nointer = ugee3_corr_nointer,
+      ugee3_corr_covlast = ugee3_corr_covlast,
+      ugee3_indep_nointer_time = ugee3_indep_nointer_time, 
+      ugee3_indep_covlast_time = ugee3_indep_covlast_time,
+      ugee3_corr_nointer_time = ugee3_corr_nointer_time,
+      ugee3_corr_covlast_time = ugee3_corr_covlast_time
+    ),
+    group_number = group_number
+  ))
+}
+
+summarize_ugee <- function(model, ugee_type = c("ugee1", "ugee3"), group_number, nsub,
+                           has_interaction = FALSE) {
+  ugee_type <- match.arg(ugee_type)
+
+  # Define group indices
+  within_idx  <- if (group_number == 2) 1 else 1:3
+  between_idx <- if (group_number == 2) 2 else 4:9
+  res <- list()
+
+  # (1) Modality: only for UGEE3
+  if (ugee_type == "ugee3") {
+    res[[length(res) + 1]] <- cbind(
+      model$theta[2:3],
+      model$sigma_theta[2:3],
+      model$theta[2:3] / model$sigma_theta[2:3] / sqrt(nsub),
+      get_p(model, 2:3)$individual
+    )
+  }else{
+    res[[length(res) + 1]] <- rbind(rep(NA, 4), rep(NA, 4))
+  }
+
+  # (2) Scale & Location
+  scale_start <- if (ugee_type == "ugee1") 2 else 4
+  scale_end   <- scale_start + length(within_idx) - 1
+  loc_start   <- scale_end + 1
+  loc_end     <- loc_start + length(between_idx) - 1
+
+  scale_terms <- scale_start:scale_end
+  loc_terms   <- loc_start:loc_end
+
+  if (group_number == 2) {
+    # Two-group: single parameter → return full statistics
+    for (t in list(scale_terms, loc_terms)) {
+      res[[length(res) + 1]] <- cbind(
+        model$theta[t],
+        model$sigma_theta[t],
+        model$theta[t] / model$sigma_theta[t] / sqrt(nsub),
+        get_p(model, t)$individual
+      )
+      
+    }
+  } else {
+    # Four-group: multiple components → overall p-value only
+    res[[length(res) + 1]] <- c(NA, NA, NA, get_p(model, scale_terms)$overall)
+    res[[length(res) + 1]] <- c(NA, NA, NA, get_p(model, loc_terms)$overall)
+  }
+
+  # (3) Covariates (default: 4)
+  cov_start <- loc_end + 1
+  cov_end   <- cov_start + 3
+  res[[length(res) + 1]] <- cbind(
+    model$theta[cov_start:cov_end],
+    model$sigma_theta[cov_start:cov_end],
+    model$theta[cov_start:cov_end] / model$sigma_theta[cov_start:cov_end] / sqrt(nsub),
+    get_p(model, cov_start:cov_end)$individual
+  )
+
+  # (4) Covariate × (Scale / Location)
+  if (has_interaction) {
+    inter_scale <- (cov_end + 1):(cov_end + length(within_idx))
+    inter_loc   <- max(inter_scale) + (1:length(between_idx))
+
+    if (group_number == 2) {
+      for (t in list(inter_scale, inter_loc)) {
+        res[[length(res) + 1]] <- cbind(
+          model$theta[t],
+          model$sigma_theta[t],
+          model$theta[t] / model$sigma_theta[t] / sqrt(nsub),
+          get_p(model, t)$individual
+        )
+      }
+    } else {
+      res[[length(res) + 1]] <- c(NA, NA, NA, get_p(model, inter_scale)$overall)
+      res[[length(res) + 1]] <- c(NA, NA, NA, get_p(model, inter_loc)$overall)
+    }
+  }
+  
+  # (5) Append overall p-values at the end
+  last_term <- if (has_interaction) max(inter_loc) else cov_end
+
+  if (ugee_type == "ugee3") {
+    # overall (modality → end)
+    res[[length(res) + 1]] <- c(NA, NA, NA, get_p(model, 2:last_term)$overall)
+    # overall (scale → end)
+    res[[length(res) + 1]] <- c(NA, NA, NA, get_p(model, scale_start:last_term)$overall)
+  } else {
+    # UGEE1: both from scale → end
+    res[[length(res) + 1]] <- c(NA, NA, NA, get_p(model, scale_start:last_term)$overall)
+    res[[length(res) + 1]] <- c(NA, NA, NA, get_p(model, scale_start:last_term)$overall)
+  }
+
+  # Combine results
+  out <- as.data.frame(do.call(rbind, res))
+  colnames(out) <- c("Coef", "SE", "t_stat", "p_value")
+  row_labels <- c(
+    c("ModalityCT_SA", "ModalityCT_FC",
+    "Scale", "Location",
+    "BMI", "handedness", "nihtbx_totalcomp_fc", "cbcl_scr_syn_totprob_t",
+    if (has_interaction) c("Scale*cbcl_scr_syn_totprob_t", "Location*cbcl_scr_syn_totprob_t"),
+    "Omnibus", "Omnibus_Nomodality"
+  ))
+  rownames(out) <- row_labels
+
+  out
+}
+
+combine_results <- function(sample_data, ugee_results, group_number){
+  nsub <- nrow(sample_data$s_sample)
+  
+  # models
+  ugee1_nointer <- summarize_ugee(ugee_results$UGEE1$ugee1_nointer, 
+                                  ugee_type = "ugee1", group_number = group_number, 
+                                  nsub = nsub, has_interaction = FALSE)
+  ugee1_interact <- summarize_ugee(ugee_results$UGEE1$ugee1_interact, 
+                                   ugee_type = "ugee1", group_number = group_number, 
+                                   nsub = nsub, has_interaction = TRUE)
+  ugee3_indep_nointer <- summarize_ugee(ugee_results$UGEE3$ugee3_indep_nointer, 
+                                        ugee_type = "ugee3", group_number = group_number, 
+                                        nsub = nsub, has_interaction = FALSE)
+  ugee3_indep_covlast <- summarize_ugee(ugee_results$UGEE3$ugee3_indep_covlast, 
+                                        ugee_type = "ugee3", group_number = group_number,
+                                        nsub = nsub, has_interaction = TRUE)
+  ugee3_corr_nointer <- summarize_ugee(ugee_results$UGEE3$ugee3_corr_nointer, 
+                                        ugee_type = "ugee3", group_number = group_number, 
+                                       nsub = nsub, has_interaction = FALSE)
+  ugee3_corr_covlast <- summarize_ugee(ugee_results$UGEE3$ugee3_corr_covlast, 
+                                        ugee_type = "ugee3", group_number = group_number, 
+                                       nsub = nsub, has_interaction = TRUE)
+  
+  # big dataframe
+  big_df_nointer <- cbind(ugee1_nointer, ugee3_indep_nointer, ugee3_corr_nointer) %>% 
+    as.data.frame() %>%
+    `colnames<-`(rep(c("Coefficient", "SE", "ES", "p"), 3)) %>%
+    kable() %>%
+    add_header_above(c(" " = 1, "UGEE1" = 4, "UGEE3_indep" = 4, "UGEE3_corr" = 4))
+  
+  big_df_inter <- cbind(ugee1_interact, ugee3_indep_covlast, ugee3_corr_covlast) %>% 
+    as.data.frame() %>%
+    `colnames<-`(rep(c("Coefficient", "SE", "ES", "p"), 3)) %>%
+    kable() %>%
+    add_header_above(c(" " = 1, "UGEE1" = 4, "UGEE3_indep" = 4, "UGEE3_corr" = 4))
+  
+  time <- cbind(ugee_results$UGEE1$ugee1_nointer_time,
+        ugee_results$UGEE3$ugee3_indep_nointer_time, 
+        ugee_results$UGEE3$ugee3_corr_nointer_time) %>%
+  rbind(cbind(ugee_results$UGEE1$ugee1_interact_time, 
+              ugee_results$UGEE3$ugee3_indep_covlast_time, 
+              ugee_results$UGEE3$ugee3_corr_covlast_time)) %>%
+  `rownames<-`(c("Without interaction", "With interaction")) %>%
+  `colnames<-`(c("UGEE1", "UGEE3 indep", "UGEE3 corr")) %>%
+  kable(caption = "Unit = sec")
+  
+  return(list(big_df_nointer = big_df_nointer, big_df_inter = big_df_inter, time = time))
+}
+```
+
+```{r 10percent}
+# Select 10% of subjects
+# sample_data10 <- sample_data_combined(10)
+# saveRDS(sample_data10, "sample_data10.rds")
+sample_data10 <- readRDS("sample_data10.rds")
+```
+
+
+```{r}
+# library(vegan)
+# 
+# # Using adonis2 (recommended)
+# set.seed(1234)
+# sample_ids <- cc_abcd_s %>%
+#     group_by(dx) %>%
+#     sample_frac(10/100, replace = FALSE) %>%
+#     pull(src_subject_id)
+#   
+# # variable table
+# site <- cc_abcd_s %>%
+#   filter(src_subject_id %in% sample_ids) %>%
+#   select(site)
+# 
+# site_vec <- c(site)$site
+# dx <- cc_abcd_s %>%
+#   filter(src_subject_id %in% sample_ids) %>%
+#   select(dx)
+# dx_vec <- c(dx)$dx
+# adonis2(sample_data10$ct_dist_sub ~ site_vec, permutations = 50, method = "euclidean")
+# adonis2(sample_data10$sa_dist_sub ~ site_vec, permutations = 50, method = "euclidean")
+# adonis2(sample_data10$fc_dist_sub ~ site_vec, permutations = 50, method = "euclidean")
+# 
+# # Using the older adonis function (still works)
+# permanova_result_old <- adonis(d.mat ~ group, permutations = 999, method = "euclidean")
+```
+
+# Modalities
+
+We'll use all brain regions for inference first.
+
+**Modalities:** Cortical Thickness, Surface Area, Functional Connectivity
+
+**Covariates:** BMI, handedness, nihtbx_totalcomp_fc, cbcl_scr_syn_totprob_t
+
+# EDA
+
+## PCoA plot
+
+```{r pcoa}
+get_pcoa <- function(distmat, dx = sample_data10$s_sample$dx_f, 
+                     dx_binary = sample_data10$s_sample$dx_bin_f){
+  pcoa <- cmdscale(distmat, k = 2, eig = T, add = T) 
+  pcoa_data <- as.data.frame(pcoa$points) 
+  pcoa_data$item <- rownames(pcoa_data) 
+  pe <- format(round(100 * pcoa$eig/sum(pcoa$eig),1), nsmall = 1) 
+  pcoa_data <- cbind(pcoa_data, dx)
+  pcoa_data_binary <- cbind(pcoa_data, dx_binary)
+  
+  
+  # Create the plot with R code 
+  p1 = ggplot(pcoa_data,aes(x = V1, y = V2, color = dx)) +   
+    geom_point() +   
+    stat_ellipse() +   
+    labs(x = paste0("PCo 1 (",pe[1],"%)"), y = paste0("PCo 2 (",pe[2],"%)"),
+         color = "Group") +
+    theme_bw()
+  
+  p2 = ggplot(pcoa_data,aes(x = V1, y = V2, color = dx_binary)) +   
+    geom_point() +   
+    stat_ellipse() +   
+    labs(x = paste0("PCo 1 (",pe[1],"%)"), y = paste0("PCo 2 (",pe[2],"%)"),
+         color = "Group") +
+    scale_color_discrete(labels = c("CN", "Disorder")) +
+    theme_bw()
+
+  p = ggarrange(p1, p2, ncol = 2)
+  return(list(p = p, p1 = p1, p2 = p2))
+}
+
+# Binarized group
+pcoa_ct_bin <- get_pcoa(distmat = sample_data10$ct_dist_sub)$p2 + ggtitle("CT modality")
+pcoa_sa_bin <- get_pcoa(distmat = sample_data10$sa_dist_sub)$p2 + ggtitle("SA modality")
+pcoa_fc_bin <- get_pcoa(distmat = sample_data10$fc_dist_sub)$p2 + ggtitle("FC modality")
+
+pcoa_all <- ggarrange(
+  pcoa_ct_bin, pcoa_sa_bin, pcoa_fc_bin,
+  ncol = 3,
+  common.legend = TRUE,
+  legend = "top",  
+  labels = NULL       
+)
+pcoa_all <- annotate_figure(
+  pcoa_all,
+  top = text_grob("PCoA by Modality", face = "bold", size = 14)
+)
+pcoa_all
+ggsave("pcoa_all.jpg", width = 10, height = 4, dpi = 600)
+
+# Four groups
+pcoa_ct4 <- get_pcoa(distmat = sample_data10$ct_dist_sub)$p1 + 
+  ggtitle("CT modality")
+pcoa_sa4 <- get_pcoa(distmat = sample_data10$sa_dist_sub)$p1 + 
+  ggtitle("SA modality")
+pcoa_fc4 <- get_pcoa(distmat = sample_data10$fc_dist_sub)$p1 + 
+  ggtitle("FC modality")
+
+pcoa_all <- ggarrange(
+  pcoa_ct4, pcoa_sa4, pcoa_fc4,
+  ncol = 3,
+  common.legend = TRUE,
+  legend = "top",  
+  labels = NULL       
+)
+pcoa_all <- annotate_figure(
+  pcoa_all,
+  top = text_grob("PCoA by Modality (Four Groups)", face = "bold", size = 14)
+)
+pcoa_all
+ggsave("pcoa_all_4groups.jpg", width = 10, height = 4, dpi = 600)
+```
+
+## Distance correlation
+
+```{r correlation}
+# Compute correlation between modalities
+cor_ct_sa <- distcor(sample_data10$ct_dist_sub, sample_data10$sa_dist_sub)
+cor_ct_fc <- distcor(sample_data10$ct_dist_sub, sample_data10$fc_dist_sub)
+cor_sa_fc <- distcor(sample_data10$sa_dist_sub, sample_data10$fc_dist_sub)
+
+# heatmap 
+cor_mat <- matrix(c(1, cor_ct_sa, cor_ct_fc,
+                cor_ct_sa, 1, cor_sa_fc,
+                cor_ct_fc, cor_sa_fc, 1),
+              nrow = 3, byrow = TRUE)
+rownames(cor_mat) <- colnames(cor_mat) <- c("CT", "SA", "FC")
+```
+
+```{r}
+df <- as.data.frame(as.table(cor_mat))
+colnames(df) <- c("Var1", "Var2", "Correlation")
+
+ggplot(df, aes(Var1, Var2, fill = Correlation)) +
+  geom_tile(color = "white") +
+  scale_fill_gradient2(low = "blue", high = "red", mid = "white",
+                       midpoint = 0, limit = c(-1, 1), space = "Lab") +
+  geom_text(aes(label = sprintf("%.2f", Correlation)), color = "black", size = 5) +
+  theme_minimal() +
+  labs(fill = "Distance Correlation", x = "", y = "") +
+  theme(
+    axis.text.x  = element_text(size = 14,  hjust = 1),           
+    axis.text.y  = element_text(size = 14),                        
+    axis.title.x = element_text(size = 16),                       
+    axis.title.y = element_text(size = 16),                      
+    legend.title = element_text(size = 14),                   
+    legend.text  = element_text(size = 12)                         
+  )
+
+ggsave("correlation.jpg", width = 7, height = 5, dpi = 600)
+```
+
+## Ideal PCs
+
+```{r pca}
+# PCA
+pc <- prcomp(sample_data10$D_mean, center = TRUE, scale. = TRUE)
+# variance explained
+var_explained <- pc$sdev^2
+prop <- var_explained / sum(var_explained)
+cumprop <- cumsum(prop)
+
+n_pc <- which(cumprop >= 0.9)[1]
+
+# plot
+df <- tibble(
+  PC = seq_along(prop),
+  Explained = prop,
+  Cumulative = cumprop
+) %>% slice(1:10) 
+
+ggplot(df, aes(x = PC)) +
+  geom_col(aes(y = Explained), fill = "skyblue") +
+  geom_line(aes(y = Cumulative), color = "red", size = 1) +
+  geom_point(aes(y = Cumulative), color = "red") +
+  geom_hline(yintercept = 0.8, linetype = "dashed", color = "gray40") +
+  geom_hline(yintercept = 0.9, linetype = "dashed", color = "gray40") +
+  annotate("text", x = 10, y = 0.8, label = "80%", vjust = -0.5, hjust = 1, size = 4) +
+  annotate("text", x = 10, y = 0.9, label = "90%", vjust = -0.5, hjust = 1, size = 4) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+  labs(x = "Principal Component",
+       y = "Explained / Cumulative Variance",
+       title = "Scree Plot with Cumulative Variance") +
+  theme_bw()
+
+ggsave("pca.jpg", width = 6, height = 4, dpi = 600)
+```
+
+# Models with 10% data
+
+## SiMMR
+
+```{r eval=FALSE, include=FALSE}
+# Without interaction
+simmr_nointer_time <- system.time({
+    simmr_nointer <- simmr(D = sample_data10$D, 
+      X = list(group = sample_data10$s_sample$dx_bin_f, 
+               BMI = sample_data10$s_sample$BMI, 
+               handedness = sample_data10$s_sample$handedness,
+               nihtbx_totalcomp_fc = sample_data10$s_sample$nihtbx_totalcomp_fc,
+               cbcl_scr_syn_totprob_t = sample_data10$s_sample$cbcl_scr_syn_totprob_t), 
+      variables = c("group", "BMI", "handedness",
+                    "nihtbx_totalcomp_fc",
+                    "cbcl_scr_syn_totprob_t"), 
+      pc.n = n_pc, 
+      n.perm = 100)
+  })["elapsed"]
+
+
+# With interaction (last covariate)
+simmr_interact_time <- system.time({
+    simmr_interact <- simmr(D = sample_data10$D, 
+      X = list(group = sample_data10$s_sample$dx_bin_f, 
+               BMI = sample_data10$s_sample$BMI, 
+               handedness = sample_data10$s_sample$handedness,
+               nihtbx_totalcomp_fc = sample_data10$s_sample$nihtbx_totalcomp_fc,
+               cbcl_scr_syn_totprob_t = sample_data10$s_sample$cbcl_scr_syn_totprob_t,
+               interaction = sample_data10$s_sample$cbcl_scr_syn_totprob_t *
+                 (as.numeric(sample_data10$dx_bin_f)-1)), 
+      variables = c("group", "BMI", "handedness", "nihtbx_totalcomp_fc",
+                    "cbcl_scr_syn_totprob_t", "interaction"), 
+      pc.n = n_pc, 
+      n.perm = 100)
+  })["elapsed"]
+
+saveRDS(
+  list(
+    simmr_nointer = simmr_nointer,
+    simmr_interact = simmr_interact,
+    simmr_nointer_time = simmr_nointer_time,
+    simmr_interact_time = simmr_interact_time
+  ),
+  file = "SiMMR_2groups.rds"
+)
+```
+
+```{r simmr}
+list2env(readRDS("SiMMR_2groups.rds"), .GlobalEnv)
+```
+
+## UGEE
+
+```{r 10percent_ugee}
+# UGEE_sample10_2groups <- UGEE_analysis(sample_data = sample_data10, group_number = 2, cor_mat = cor_mat)
+# saveRDS(UGEE_sample10_2groups, "UGEE_sample10_2groups.rds")
+UGEE_sample10_2groups <- readRDS("UGEE_sample10_2groups.rds")
+```
+
+## Results
+
+```{r}
+simmr_nointer$perm.p %>% kable()
+simmr_interact$perm.p %>% kable()
+simmr_nointer_time
+simmr_interact_time
+```
+
+
+```{r 10percent_results}
+results1 <- combine_results(sample_data = sample_data10, 
+                            ugee_results = UGEE_sample10_2groups,
+                            group_number = 2)
+results1$big_df_nointer
+results1$big_df_inter
+results1$time
+```
+
+
+# Models with 100% data (2 groups)
+
+```{r 100percent}
+# Select 100% of subjects
+# sample_data100 <- sample_data_combined(100)
+# saveRDS(sample_data100, "sample_data100.rds")
+sample_data100 <- readRDS("sample_data100.rds")
+```
+
+## UGEE
+
+```{r 100percent_ugee}
+# UGEE_sample100_2groups <- UGEE_analysis(sample_data = sample_data100,
+#                                         group_number = 2, cor_mat = cor_mat)
+# saveRDS(UGEE_sample100_2groups, "UGEE_sample100_2groups.rds")
+UGEE_sample100_2groups <- readRDS("UGEE_sample100_2groups.rds")
+```
+
+## Results
+
+```{r 100percent_results}
+results2 <- combine_results(sample_data = sample_data100,
+                            ugee_results = UGEE_sample100_2groups,
+                            group_number = 2)
+results2$big_df_nointer
+results2$big_df_inter
+results2$time
+```
+
+
+# Models with 100% data (4 groups)
+
+## UGEE
+
+```{r 100percent_4groups}
+# UGEE_sample100_4groups <- UGEE_analysis(sample_data = sample_data100, group_number = 4, cor_mat = cor_mat)
+# saveRDS(UGEE_sample100_4groups, "UGEE_sample100_4groups.rds")
+UGEE_sample100_4groups <- readRDS("UGEE_sample100_4groups.rds")
+```
+
+## Results
+
+```{r 100percent_4groups_results}
+results3 <- combine_results(sample_data = sample_data100,
+                            ugee_results = UGEE_sample100_4groups,
+                            group_number = 4)
+results3$big_df_nointer
+results3$big_df_inter
+results3$time
+```
+
+
+# Group by modality model
+
+```{r eval=FALSE, include=FALSE}
+# sample_data100 <- readRDS("sample_data100.rds")
+
+# ---- UGEE3 ----
+# Independent
+## With interaction
+ugee3_indep_modality_time <- system.time({
+    ugee3_indep_modality <- ugee3_general(dij_all = sample_data100$D, 
+                                       grp_all = as.numeric(sample_data100$s_sample$dx_bin_f), 
+                                       z = sample_data100$zmat, 
+                                       interaction_type = "modality")
+  })["elapsed"]
+
+# Correlated
+## With interaction
+ugee3_corr_modality_time <- system.time({
+    ugee3_corr_modality <- ugee3_general(dij_all = sample_data100$D, 
+                                       grp_all = as.numeric(sample_data100$s_sample$dx_bin_f), 
+                                       R_input = cor_mat,
+                                       z = sample_data100$zmat, 
+                                       interaction_type = "modality")
+  })["elapsed"]
+
+saveRDS(
+  list(
+    ugee3_indep_modality = ugee3_indep_modality, 
+    ugee3_corr_modality = ugee3_corr_modality,
+    ugee3_indep_modality_time = ugee3_indep_modality_time,
+    ugee3_corr_modality_time = ugee3_corr_modality_time
+  ),
+  file = "UGEE3_modality_group.rds"
+)
+```
+
+```{r}
+list2env(readRDS("UGEE3_modality_group.rds"), .GlobalEnv)
+
+cbind(ugee3_indep_modality$theta, ugee3_indep_modality$sigma_theta, 
+      ugee3_indep_modality$theta / ugee3_indep_modality$sigma_theta / sqrt(nrow(sample_data100$s_sample)),
+      get_p(ugee3_indep_modality, terms = 1:13)$individual) %>%
+  `colnames<-`(c("Coefficients", "SE", "Effect Size", "p-value"))
+cbind(ugee3_corr_modality$theta, ugee3_corr_modality$sigma_theta, 
+      ugee3_corr_modality$theta / ugee3_corr_modality$sigma_theta / sqrt(nrow(sample_data100$s_sample)),
+      get_p(ugee3_corr_modality, terms = 1:13)$individual) %>%
+  `colnames<-`(c("Coefficients", "SE", "Effect Size", "p-value"))
+```
+
+# Sensitivity Analysis 1 - Site Effect
+
+## Preparation
+
+```{r}
+# Use the same IDs as primary analyses
+id100 <- sample_data100$s_sample$src_subject_id
+site100 <- cc_abcd_s %>% filter(src_subject_id %in% id100) %>% pull(site)
+s_sample <- sample_data100$s_sample
+
+# CT
+ct100 <- cc_abcd_s %>% filter(src_subject_id %in% id100) %>%
+  select(contains("CT", ignore.case = FALSE)) %>% 
+    scale(., center = TRUE, scale = TRUE)
+
+# SA
+sa100 <- cc_abcd_s %>% filter(src_subject_id %in% id100) %>%
+  select(contains("SA", ignore.case = FALSE)) %>% 
+    scale(., center = TRUE, scale = TRUE)
+
+# FC
+fc100 <- cc_abcd_aseg %>% filter(src_subject_id %in% id100) %>%
+  select(contains("rsfmri", ignore.case = FALSE)) %>% 
+    scale(., center = TRUE, scale = TRUE)
+
+# Regression and residuals
+resid_ct <- lm(ct100 ~ site100) %>% resid()
+resid_sa <- lm(sa100 ~ site100) %>% resid() 
+resid_fc <- lm(fc100 ~ site100) %>% resid()
+
+# distance
+dist_resid_ct <- dist(resid_ct, method = "euclidean") %>% as.matrix()
+rownames(dist_resid_ct) <- colnames(dist_resid_ct) <- id100
+dist_resid_sa <- dist(resid_sa, method = "euclidean") %>% as.matrix()
+rownames(dist_resid_sa) <- colnames(dist_resid_sa) <- id100
+dist_resid_fc <- dist(resid_fc, method = "euclidean") %>% as.matrix()
+rownames(dist_resid_fc) <- colnames(dist_resid_fc) <- id100
+  
+# Preparation for model
+D_resid <- list(as.matrix(dist_resid_ct), as.matrix(dist_resid_sa), as.matrix(dist_resid_fc))
+D_mean_resid <- Reduce("+", D_resid) / length(D_resid)
+zmat <- s_sample %>% 
+  select(c("BMI", "handedness", "nihtbx_totalcomp_fc", "cbcl_scr_syn_totprob_t")) %>%
+  as.matrix()
+```
+
+
+## UGEE
+
+```{r 100percent_ugee_sens}
+sample_data100_sens <- list(
+        s_sample = s_sample,
+        ct_dist_sub = dist_resid_ct,
+        sa_dist_sub = dist_resid_sa,
+        fc_dist_sub = dist_resid_fc,
+        D = D_resid,
+        D_mean = D_mean_resid,
+        zmat = zmat
+      )
+
+# recompute a new cor_mat
+id10 <- sample_data10$s_sample$src_subject_id
+
+cor_ct_sa_resid <- distcor(dist_resid_ct[id10, id10], dist_resid_sa[id10, id10])
+cor_ct_fc_resid <- distcor(dist_resid_ct[id10, id10], dist_resid_fc[id10, id10])
+cor_sa_fc_resid <- distcor(dist_resid_sa[id10, id10], dist_resid_fc[id10, id10])
+
+cor_mat_resid <- matrix(c(1, cor_ct_sa_resid, cor_ct_fc_resid,
+                cor_ct_sa_resid, 1, cor_sa_fc_resid,
+                cor_ct_fc_resid, cor_sa_fc_resid, 1),
+              nrow = 3, byrow = TRUE)
+rownames(cor_mat_resid) <- colnames(cor_mat_resid) <- c("CT", "SA", "FC")
+
+# analysis
+# UGEE_sample100_2groups_sens <- UGEE_analysis(sample_data = sample_data100_sens,
+#                                         group_number = 2, cor_mat = cor_mat_resid)
+# saveRDS(UGEE_sample100_2groups_sens, "UGEE_sample100_2groups_sens.rds")
+UGEE_sample100_2groups_sens <- readRDS("UGEE_sample100_2groups_sens.rds")
+```
+
+## Results
+
+```{r 100percent_results_sens}
+results2_sens <- combine_results(sample_data = sample_data100_sens,
+                            ugee_results = UGEE_sample100_2groups_sens,
+                            group_number = 2)
+results2_sens$big_df_nointer
+results2_sens$big_df_inter
+results2_sens$time
+```
+
+## Site-effect removed group by modality model
+
+```{r 100percent_modality_sens, eval=FALSE, include=FALSE}
+# This chunk completes the site-effect removed results so they match the
+# primary two-group analyses.
+
+ugee3_indep_modality_sens_time <- system.time({
+    ugee3_indep_modality_sens <- ugee3_general(
+      dij_all = sample_data100_sens$D,
+      grp_all = as.numeric(sample_data100_sens$s_sample$dx_bin_f),
+      z = sample_data100_sens$zmat,
+      interaction_type = "modality")
+  })["elapsed"]
+
+ugee3_corr_modality_sens_time <- system.time({
+    ugee3_corr_modality_sens <- ugee3_general(
+      dij_all = sample_data100_sens$D,
+      grp_all = as.numeric(sample_data100_sens$s_sample$dx_bin_f),
+      R_input = cor_mat_resid,
+      z = sample_data100_sens$zmat,
+      interaction_type = "modality")
+  })["elapsed"]
+
+saveRDS(
+  list(
+    ugee3_indep_modality_sens = ugee3_indep_modality_sens,
+    ugee3_corr_modality_sens = ugee3_corr_modality_sens,
+    ugee3_indep_modality_sens_time = ugee3_indep_modality_sens_time,
+    ugee3_corr_modality_sens_time = ugee3_corr_modality_sens_time
+  ),
+  file = "UGEE3_modality_group_sens.rds"
+)
+```
+
+```{r 100percent_modality_results_sens}
+if (file.exists("UGEE3_modality_group_sens.rds")) {
+  list2env(readRDS("UGEE3_modality_group_sens.rds"), .GlobalEnv)
+
+  cbind(
+    ugee3_indep_modality_sens$theta,
+    ugee3_indep_modality_sens$sigma_theta,
+    ugee3_indep_modality_sens$theta /
+      ugee3_indep_modality_sens$sigma_theta /
+      sqrt(nrow(sample_data100_sens$s_sample)),
+    get_p(ugee3_indep_modality_sens, terms = 1:13)$individual
+  ) %>%
+    `colnames<-`(c("Coefficients", "SE", "Effect Size", "p-value"))
+
+  cbind(
+    ugee3_corr_modality_sens$theta,
+    ugee3_corr_modality_sens$sigma_theta,
+    ugee3_corr_modality_sens$theta /
+      ugee3_corr_modality_sens$sigma_theta /
+      sqrt(nrow(sample_data100_sens$s_sample)),
+    get_p(ugee3_corr_modality_sens, terms = 1:13)$individual
+  ) %>%
+    `colnames<-`(c("Coefficients", "SE", "Effect Size", "p-value"))
+} else {
+  message("Run chunk 100percent_modality_sens to create UGEE3_modality_group_sens.rds.")
+}
+```
+
+## Site-effect removed four-group analysis
+
+```{r 100percent_4groups_ugee_sens, eval=FALSE, include=FALSE}
+# This chunk completes the site-effect removed supplement results for
+# the four-group analysis.
+
+UGEE_sample100_4groups_sens <- UGEE_analysis(
+  sample_data = sample_data100_sens,
+  group_number = 4,
+  cor_mat = cor_mat_resid
+)
+
+saveRDS(UGEE_sample100_4groups_sens, "UGEE_sample100_4groups_sens.rds")
+```
+
+```{r 100percent_4groups_results_sens}
+if (file.exists("UGEE_sample100_4groups_sens.rds")) {
+  UGEE_sample100_4groups_sens <- readRDS("UGEE_sample100_4groups_sens.rds")
+
+  results3_sens <- combine_results(
+    sample_data = sample_data100_sens,
+    ugee_results = UGEE_sample100_4groups_sens,
+    group_number = 4
+  )
+
+  results3_sens$big_df_nointer
+  results3_sens$big_df_inter
+  results3_sens$time
+} else {
+  message("Run chunk 100percent_4groups_ugee_sens to create UGEE_sample100_4groups_sens.rds.")
+}
+```
+
+<!-- # Sensitivity Analysis 2 -->
+
+<!-- ## With 80% data -->
+
+<!-- ```{r} -->
+<!-- # Select 80% of subjects -->
+<!-- # sample_data80 <- sample_data_combined(80) -->
+<!-- # saveRDS(sample_data80, "sample_data80.rds") -->
+<!-- sample_data80 <- readRDS("sample_data80.rds") -->
+
+<!-- # UGEE_sample80_2groups <- UGEE_analysis(sample_data = sample_data80, -->
+<!-- #                                         group_number = 2, cor_mat = cor_mat) -->
+<!-- # saveRDS(UGEE_sample80_2groups, "UGEE_sample80_2groups.rds") -->
+<!-- UGEE_sample80_2groups <- readRDS("UGEE_sample80_2groups.rds") -->
+
+<!-- results4 <- combine_results(sample_data = sample_data80, -->
+<!--                             ugee_results = UGEE_sample80_2groups, -->
+<!--                             group_number = 2) -->
+<!-- results4$big_df_nointer -->
+<!-- results4$big_df_inter -->
+<!-- results4$time -->
+<!-- ``` -->
+
+
+
+<!-- ## With 90% data -->
+
+<!-- ```{r} -->
+<!-- # Select 90% of subjects -->
+<!-- # sample_data90 <- sample_data_combined(90) -->
+<!-- # saveRDS(sample_data90, "sample_data90.rds") -->
+<!-- sample_data90 <- readRDS("sample_data90.rds") -->
+
+<!-- # UGEE_sample90_2groups <- UGEE_analysis(sample_data = sample_data90, -->
+<!-- #                                         group_number = 2, cor_mat = cor_mat) -->
+<!-- # saveRDS(UGEE_sample90_2groups, "UGEE_sample90_2groups.rds") -->
+<!-- UGEE_sample90_2groups <- readRDS("UGEE_sample90_2groups.rds") -->
+
+<!-- results5 <- combine_results(sample_data = sample_data90, -->
+<!--                             ugee_results = UGEE_sample90_2groups, -->
+<!--                             group_number = 2) -->
+<!-- results5$big_df_nointer -->
+<!-- results5$big_df_inter -->
+<!-- results5$time -->
+<!-- ``` -->
+
+<!-- ## With 95% data -->
+
+<!-- ```{r} -->
+<!-- # Select 95% of subjects -->
+<!-- # sample_data95 <- sample_data_combined(95) -->
+<!-- # saveRDS(sample_data95, "sample_data95.rds") -->
+<!-- sample_data95 <- readRDS("sample_data95.rds") -->
+
+<!-- # UGEE_sample95_2groups <- UGEE_analysis(sample_data = sample_data95, -->
+<!-- #                                         group_number = 2, cor_mat = cor_mat) -->
+<!-- # saveRDS(UGEE_sample95_2groups, "UGEE_sample95_2groups.rds") -->
+<!-- UGEE_sample95_2groups <- readRDS("UGEE_sample95_2groups.rds") -->
+
+<!-- results6 <- combine_results(sample_data = sample_data95, -->
+<!--                             ugee_results = UGEE_sample95_2groups, -->
+<!--                             group_number = 2) -->
+<!-- results6$big_df_nointer -->
+<!-- results6$big_df_inter -->
+<!-- results6$time -->
+<!-- ``` -->
+
+# Table 1 {.tabset}
+
+## Structural data {.tabset}
+
+```{r eval=FALSE, include=FALSE}
+# Select variables
+dat = cc_abcd_s %>% dplyr::select(src_subject_id, age_years, sex_01, GMV, sGMV, 
+                                  WMV, site, dx, dx_binary,
+                      # CBCL
+                      starts_with("cbcl"),
+                      # birthweight,
+                      bw,
+                      # BMI
+                      BMI,
+                      # Handedness
+                      ehi_y_ss_scoreb,
+                      # NIH-TB
+                      starts_with("nihtbx"),
+                      # Regional brain outcomes
+                      starts_with("lh_Vol"), starts_with("rh_Vol"), starts_with("lh_CT"), starts_with("rh_CT")
+                      )
+
+# data clean: 
+# BMI: the values outside of the 1% lower and upper quantiles are considered mis-input and replaced with missing
+# thres = quantile(dat$BMI, probs = c(0.01, 0.99), na.rm = TRUE)
+# dat$BMI = ifelse(dat$BMI < thres[1], NA, dat$BMI)
+# dat$BMI = ifelse(dat$BMI > thres[2], NA, dat$BMI)
+
+# Handedness: Last observed carried forward
+dat %<>% arrange(src_subject_id, age_years)
+dat$handedness_impute = dat$ehi_y_ss_scoreb
+dat <- dat %>% group_by(src_subject_id) %>% fill(handedness_impute, .direction = "down")
+dat$handedness <- factor(dat$handedness_impute, levels = 1:3, labels = c("Right-handed", "Not right-handed", "Not right-handed"))
+```
+
+```{r eval=FALSE, include=FALSE}
+# Labels
+label(dat$nihtbx_picvocab_fc) = "Picture Vocabulary Test"
+label(dat$nihtbx_flanker_fc) = "Flanker Inhibitory Control and Attention Test"
+label(dat$nihtbx_list_fc) = "List Sorting Working Memory Test"
+label(dat$nihtbx_cardsort_fc) = "Dimensional Change Card Sort Test"
+label(dat$nihtbx_pattern_fc) = "Pattern Comparison Processing Speed Test"
+label(dat$nihtbx_picture_fc) = "Picture Sequence Memory Test"
+label(dat$nihtbx_reading_fc) = "Oral Reading Recognition Test"
+label(dat$nihtbx_fluidcomp_fc) = "Cognition Fluid Composite"
+label(dat$nihtbx_cryst_fc) = "Crystallized Composite"
+label(dat$nihtbx_totalcomp_fc) = "Cognition Total Composite Score"
+
+label(dat$cbcl_scr_syn_totprob_t) = "Total Problem CBCL Syndrome Scale"
+label(dat$bw) = "Birth Weight"
+label(dat$BMI) = "BMI"
+label(dat$handedness) = "Handedness"
+
+# Table 1
+my.render.cont <- function(x) {
+    with(stats.default(x), 
+         c("",
+           
+          "Mean (SD)" = sprintf("%s (%s)",
+                                round_pad(MEAN, 1),
+                                round_pad(SD, 1)),
+         
+          "Median (Min, Max)" = sprintf("%s (%s, %s)",
+                                       round_pad(MEDIAN, 1), 
+                                       round_pad(MIN, 1), 
+                                       round_pad(MAX, 1)),
+          "N" = sprintf("%s",
+                        N))
+    )
+}
+```
+
+### 6 groups
+
+```{r eval=FALSE, include=FALSE}
+tangram(dx ~ nihtbx_picvocab_fc + nihtbx_flanker_fc + nihtbx_list_fc + nihtbx_list_fc + nihtbx_cardsort_fc + nihtbx_pattern_fc + nihtbx_picture_fc + nihtbx_reading_fc + nihtbx_fluidcomp_fc + nihtbx_cryst_fc + nihtbx_totalcomp_fc + 
+         cbcl_scr_syn_totprob_t + cbcl_scr_syn_anxdep_t + cbcl_scr_syn_withdep_t + cbcl_scr_syn_somatic_t + cbcl_scr_syn_social_t + cbcl_scr_syn_thought_t + cbcl_scr_syn_attention_t + cbcl_scr_syn_rulebreak_t +  cbcl_scr_syn_aggressive_t + cbcl_scr_syn_internal_t + cbcl_scr_syn_external_t + 
+         bw + BMI + handedness, data = dat,digits=2, test=T,collapse_single = F,overall=T, msd=T, pformat=3)
+```
+
+### 2 groups
+
+```{r eval=FALSE, include=FALSE}
+tangram(dx_binary ~ nihtbx_picvocab_fc + nihtbx_flanker_fc + nihtbx_list_fc + nihtbx_list_fc + nihtbx_cardsort_fc + nihtbx_pattern_fc + nihtbx_picture_fc + nihtbx_reading_fc + nihtbx_fluidcomp_fc + nihtbx_cryst_fc + nihtbx_totalcomp_fc + 
+         cbcl_scr_syn_totprob_t + cbcl_scr_syn_anxdep_t + cbcl_scr_syn_withdep_t + cbcl_scr_syn_somatic_t + cbcl_scr_syn_social_t + cbcl_scr_syn_thought_t + cbcl_scr_syn_attention_t + cbcl_scr_syn_rulebreak_t +  cbcl_scr_syn_aggressive_t + cbcl_scr_syn_internal_t + cbcl_scr_syn_external_t + 
+         bw + BMI + handedness, data = dat,digits=2, test=T,collapse_single = F,overall=T, msd=T, pformat=3)
+
+rm(cc_abcd_s)
+```
+
+## rsFMRI no subcortex {.tabset}
+
+### 6 groups
+
+```{r eval=FALSE, include=FALSE}
+gp_table1 <- cc_abcd_gp %>% mutate(
+  group = group, group_binary = group_binary) %>% 
+  select(- eventname, - src_subject_id)
+
+tangram(as.formula(paste0("group ~ ", paste0(names(gp_table1)[1:169], collapse = "+"))), data = gp_table1, 
+        digits=2, test=T,
+        collapse_single = F,overall=T, msd=T, pformat=3)
+```
+
+### 2 groups
+
+```{r eval=FALSE, include=FALSE}
+tangram(as.formula(paste0("group_binary ~ ", paste0(names(gp_table1)[1:169], collapse = "+"))), data = gp_table1, 
+        digits=2, test=T,
+        collapse_single = F,overall=T, msd=T, pformat=3)
+rm(gp_table1)
+```
+
+## rsFMRI with subcortex {.tabset}
+
+### 6 groups
+
+```{r eval=FALSE, include=FALSE}
+aseg_table1 <- cc_abcd_aseg %>% mutate(
+  group = group, group_binary = group_binary) %>% 
+  select(- eventname, - src_subject_id)
+
+tangram(as.formula(paste0("group ~ ", paste0(names(aseg_table1)[1:247], collapse = "+"))),
+        data = aseg_table1, digits=2, test=T,
+        collapse_single = F,overall=T, msd=T, pformat=3)
+```
+
+### 2 groups
+
+```{r eval=FALSE, include=FALSE}
+tangram(as.formula(paste0("group_binary ~ ", paste0(names(aseg_table1)[1:247], collapse = "+"))), data = aseg_table1, digits=2, test=T,
+        collapse_single = F,overall=T, msd=T, pformat=3)
+rm(aseg_table1)
+```
+
+# Distances Modality
+
+We focus on binary group here.
+
+```{r eval=FALSE, include=FALSE}
+get_statsumm <- function(distmat, dx = group, dx_binary = group_binary){
+    
+  # Compute group-wise mean and standard deviation for each feature-pair distance
+  # 5 groups
+  group_list <- as.data.frame(cbind(dx, distmat)) %>% group_split(dx)
+  dx_summary <- lapply(group_list, function(df) {
+    vals <- as.numeric(unlist(df[ , -1], use.names = FALSE))  # remove 'group' column and flatten all distances
+    # data.frame(
+    #   group = unique(df$dx),
+    #   mean = mean(vals, na.rm = TRUE),
+    #   sd = sd(vals, na.rm = TRUE)
+    # )
+  })
+  
+  ## 2 groups
+  group_binary_list <- as.data.frame(cbind(dx_binary, as.matrix(distmat))) %>% group_split(dx_binary)
+  dx_binary_summary <- lapply(group_binary_list, function(df) {
+    vals <- as.numeric(unlist(df[ , -1], use.names = FALSE))  # remove 'group' column and flatten all distances
+    # data.frame(
+    #   group = unique(df$dx_binary),
+    #   mean = mean(vals, na.rm = TRUE),
+    #   sd = sd(vals, na.rm = TRUE)
+    # )
+  }) 
+  
+  return(list(dx_summary = dx_summary, dx_binary_summary = dx_binary_summary))
+}
+```
+
+```{r eval=FALSE, include=FALSE}
+# structural data: Euclidean distance
+modal_s <- dat %>%
+  as.data.frame() %>%
+  select(-c(src_subject_id, dx, dx_binary, handedness)) %>%
+  mutate(across(everything(), ~ {
+    if (is.numeric(.)) {
+      .
+    } else {
+      as.numeric(as.factor(.))
+    }
+  })) %>%
+  mutate(across(everything(), ~ as.numeric(scale(.)))) 
+
+dist_abcd_s <- dist(modal_s)
+```
+
+```{r eval=FALSE, include=FALSE}
+# rsFMRI no subcortex: Euclidean distance
+modal_gp <- cc_abcd_gp %>%
+  as.data.frame() %>%
+  select(-c(src_subject_id, -eventname)) %>%
+  mutate(across(everything(), ~ {
+    if (is.numeric(.)) {
+      .
+    } else {
+      as.numeric(as.factor(.))
+    }
+  })) %>%
+  mutate(across(everything(), ~ as.numeric(scale(.)))) 
+
+dist_abcd_gp <- dist(modal_gp)
+```
+
+```{r eval=FALSE, include=FALSE}
+# rsFMRI with subcortex: Euclidean distance
+modal_aseg <- cc_abcd_aseg %>%
+  as.data.frame() %>%
+  select(-c(src_subject_id, -eventname)) %>%
+  mutate(across(everything(), ~ {
+    if (is.numeric(.)) {
+      .
+    } else {
+      as.numeric(as.factor(.))
+    }
+  })) %>%
+  mutate(across(everything(), ~ as.numeric(scale(.)))) 
+
+dist_abcd_aseg <- dist(modal_aseg)
+```
+
+## Boxplot
+
+```{r, fig.cap="Boxplots of pairwise distances within each diagnostic group (CN vs. Disorder) across three imaging modalities: structural MRI, resting-state fMRI excluding subcortex, and resting-state fMRI including subcortex. Each modality shows the distribution of subject-wise distances, with data sampled to maintain a 1:1 ratio between healthy controls (CN) and individuals with disorder", eval=FALSE, include=FALSE}
+
+df <- data.frame(
+  value = c(
+    c(as.matrix(dist_abcd_s)[which(group_binary == "CN"), ]),
+    c(as.matrix(dist_abcd_s)[which(group_binary == "Disorder"), ]),
+    c(as.matrix(dist_abcd_gp)[which(group_binary == "CN"), ]),
+    c(as.matrix(dist_abcd_gp)[which(group_binary == "Disorder"), ]),
+    c(as.matrix(dist_abcd_aseg)[which(group_binary == "CN"), ]),
+    c(as.matrix(dist_abcd_aseg)[which(group_binary == "Disorder"), ])
+  ),
+  modality = rep(c("Structual", "rsFMRI no subcortex", "rsFMRI with subcortex"), each = 1e4),
+  group = rep(rep(c("CN", "Disorder"), each = 500000), 3)
+)
+
+ggplot(df, aes(x = group, y = value)) + 
+  geom_boxplot() +
+  ylab("Distance") +
+  xlab("") +
+  theme_bw() + 
+  facet_grid(~modality)
+
+# ggsave("boxplot.png")
+```
+
+```{r eval=FALSE, include=FALSE}
+stat_dist_modal <- get_statsumm(distmat = dist_abcd_s)$dx_summary %>% 
+  rbind(., get_statsumm(distmat = dist_abcd_gp)$dx_summary, 
+        get_statsumm(distmat = dist_abcd_aseg)$dx_summary) %>%
+  mutate(data = rep(c("Structual", "rsFMRI no subcortex", "rsFMRI with subcortex"), 
+                    each = n_distinct(group)),
+         group = factor(group, levels = c("CN", "ASD", "IDD", "SCZ", "Other Developmental", "Other Psychiatric")),
+         group_num = as.numeric(group)) 
+kable(stat_dist_modal, caption = "Summarized statistics among 6 groups.")
+
+# MEAN
+p1 <- ggplot(stat_dist_modal, aes(x = group_num, y = mean, color = data)) + 
+  geom_point() + 
+  geom_line() + 
+  scale_x_continuous(breaks = 1:6, labels = c("CN", "ASD", "IDD", "SCZ", "Other Developmental", "Other Psychiatric")) + 
+  labs(y = "Mean of modality distances", x = "Group", color = "Modality") + 
+  theme_bw()  
+
+# SD
+p2 <- ggplot(stat_dist_modal, aes(x = group_num, y = sd, color = data)) + 
+  geom_point() + 
+  geom_line() + 
+  scale_x_continuous(breaks = 1:6, labels = c("CN", "ASD", "IDD", "SCZ", "Other Developmental", "Other Psychiatric")) + 
+  labs(y = "SD of modality distances", x = "Group", color = "Modality") + 
+  theme_bw()  
+
+ggarrange(p1, p2, ncol = 1)
+```
+
+```{r eval=FALSE, include=FALSE}
+stat_dist_modal <- get_statsumm(distmat = dist_abcd_s)$dx_binary_summary %>% 
+  rbind(., get_statsumm(distmat = dist_abcd_gp)$dx_binary_summary, 
+        get_statsumm(distmat = dist_abcd_aseg)$dx_binary_summary) %>%
+  mutate(data = rep(c("Structual", "rsFMRI no subcortex", "rsFMRI with subcortex"), 
+                    each = 2),
+         group = factor(group, levels = c("CN", "Disorder")),
+         group_num = as.numeric(group)) 
+
+kable(stat_dist_modal, caption = "Summarized statistics between 2 groups.")
+
+# MEAN
+p1 <- ggplot(stat_dist_modal, aes(x = group_num, y = mean, color = data)) + 
+  geom_point() + 
+  geom_line() + 
+  scale_x_continuous(breaks = 1:2, labels = c("CN", "Other")) + 
+  labs(y = "Mean of modality distances", x = "Group", color = "Modality") + 
+  theme_bw()  
+
+# SD
+p2 <- ggplot(stat_dist_modal, aes(x = group_num, y = sd, color = data)) + 
+  geom_point() + 
+  geom_line() + 
+  scale_x_continuous(breaks = 1:2, labels = c("CN", "Other")) + 
+  labs(y = "SD of modality distances", x = "Group", color = "Modality") + 
+  theme_bw()  
+
+ggarrange(p1, p2, ncol = 1)
+```
+
+# Other visualizations
+
+## CN group for structural
+
+```{r eval=FALSE, include=FALSE}
+library(visNetwork)
+library(tidygraph)
+library(reshape2)
+library(dplyr)
+
+# Step 1: Correlation matrix (for one group, e.g., CN)
+cor_mat <- cor(modal_s[group_binary == "CN", ], method = "spearman")
+cor_df <- melt(cor_mat)
+cor_df <- cor_df[abs(cor_df$value) > 0.3 & cor_df$Var1 != cor_df$Var2, ]
+colnames(cor_df) <- c("from", "to", "weight")
+
+# Step 2: Build graph and detect communities
+nodes <- data.frame(name = unique(c(cor_df$from, cor_df$to)))
+graph <- tbl_graph(nodes = nodes, edges = cor_df, directed = FALSE) %>%
+  mutate(degree = centrality_degree(),
+         community = as.factor(group_louvain()))
+
+# Step 3: Prepare visNetwork input
+nodes_df <- graph %>%
+  as_tibble() %>%
+  mutate(id = name,
+         label = name,  # Display node name on the plot
+         group = community,  # For color
+         title = paste0("<b>", name, "</b><br>Degree: ", round(degree, 2)))  # Tooltip
+
+edges_df <- cor_df %>%
+  mutate(value = abs(weight))  # Controls edge width
+
+# Step 4: Create the plot
+p1 <- visNetwork(nodes_df, edges_df, width = "100%", height = "700px") %>%
+  visOptions(highlightNearest = TRUE, nodesIdSelection = TRUE) %>%
+  visPhysics(
+    solver = "forceAtlas2Based",
+    stabilization = list(enabled = TRUE, iterations = 300)
+  ) %>%
+  visLayout(randomSeed = 123) %>%
+  visInteraction(dragNodes = TRUE, dragView = TRUE, zoomView = TRUE) %>%
+  visNodes(font = list(size = 20))  # Optional: larger node labels
+
+# Display the plot
+p1
+
+```
+
+## Other group for strctural data
+
+```{r eval=FALSE, include=FALSE}
+# Step 1: Correlation matrix (for one group, e.g., CN)
+cor_mat <- cor(modal_s[group_binary == "Disorder", ], method = "spearman")
+cor_df <- melt(cor_mat)
+cor_df <- cor_df[abs(cor_df$value) > 0.3 & cor_df$Var1 != cor_df$Var2, ]
+colnames(cor_df) <- c("from", "to", "weight")
+
+# Step 2: Build graph and detect communities
+nodes <- data.frame(name = unique(c(cor_df$from, cor_df$to)))
+graph <- tbl_graph(nodes = nodes, edges = cor_df, directed = FALSE) %>%
+  mutate(degree = centrality_degree(),
+         community = as.factor(group_louvain()))
+
+# Step 3: Prepare visNetwork input
+nodes_df <- graph %>%
+  as_tibble() %>%
+  mutate(id = name,
+         label = name,  # Display node name on the plot
+         group = community,  # For color
+         title = paste0("<b>", name, "</b><br>Degree: ", round(degree, 2)))  # Tooltip
+
+edges_df <- cor_df %>%
+  mutate(value = abs(weight))  # Controls edge width
+
+# Step 4: Create the plot
+p2 <- visNetwork(nodes_df, edges_df, width = "100%", height = "700px") %>%
+  visOptions(highlightNearest = TRUE, nodesIdSelection = TRUE) %>%
+  visPhysics(
+    solver = "forceAtlas2Based",
+    stabilization = list(enabled = TRUE, iterations = 300)
+  ) %>%
+  visLayout(randomSeed = 123) %>%
+  visInteraction(dragNodes = TRUE, dragView = TRUE, zoomView = TRUE) %>%
+  visNodes(font = list(size = 20))  # Optional: larger node labels
+
+# Display the plot
+p2
+```
